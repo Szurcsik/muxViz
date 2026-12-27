@@ -11,7 +11,7 @@ BuildLayersTensor(Layers, OmegaParameter, MultisliceType)
 
 \item{OmegaParameter}{scalar, weight of links (future inter-layer links)}
 
-\item{MultisliceType}{"ordered": chain, undirected; "categorical": all-to-all, undirected; "temporal": chain, directed}
+\item{MultisliceType}{"ordered" (or its synonym "ordinal"): chain, undirected; "categorical": all-to-all, undirected; "temporal": chain, directed}
 }
 \value{
 Tensor matrix.

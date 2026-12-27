@@ -28,6 +28,7 @@ Imports:
     grid,
     igraph,
     Matrix,
+    methods,
     RColorBrewer,
     rgl,
     RSpectra,
@@ -39,5 +40,7 @@ Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.1.1
 Suggests: 
     knitr,
-    rmarkdown
+    rmarkdown,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
 VignetteBuilder: knitr

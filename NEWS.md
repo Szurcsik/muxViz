@@ -1,3 +1,29 @@
+# Fixes in this fork (branch `fix/sulyok-hibak-ritka-matrixok`)
+
+## Weights
+
+* `layoutMultiplex` and `GetConnectedComponents` passed the weight matrix to igraph without `weighted = TRUE`, so that a link of weight 10000 became 10000 parallel links. This froze R on small networks with large weights.
+* `layoutMultiplex` now uses log-compressed weights ("fr", "drl", "auto") and ignores them for the other layouts.
+
+## Wrong results (check previous analyses!)
+
+* `GetAggregateMatrixFromNetworkList`, `GetAggregateNetworkFromNetworkList`: the last node had a spurious self-loop of weight 1.
+* `GetAggregateNetworkFromNetworkList`, `GetAggregateNetworkFromSupraAdjacencyMatrix`: link weights of undirected networks were doubled.
+* `GetAggregateNetworkFromNetworkList`, `SupraAdjacencyToNetworkList`: directed networks were returned as undirected.
+* `GetMultilayerCommunities_Infomap`: links were symmetrized even if `isDirected = TRUE`.
+* `GetConnectedComponents`, `GetGiantConnectedComponent`: nodes isolated in the first layer were excluded from the component they belong to in other layers.
+* `GetMultiKCoreCentrality`: values were doubled for undirected networks, and the minimum across layers was returned instead of the documented maximum. The minimum is available with `Combine = "min"`.
+* `GetGlobalNumberTriangles`: triangles of directed networks were counted three times.
+* `GetAverageGlobalOverlapping`: values were halved for undirected networks with three or more layers.
+* `BuildLayersTensor`: "ordinal" is now a synonym of "ordered", and unknown types raise an error instead of returning a null matrix.
+* `BuildSupraTransitionMatrixFromSupraAdjacencyMatrix`: the "physical" random walk is now correct for nodes isolated in some layer, and stochasticity is checked row by row.
+
+## Performance
+
+* `GetLargestEigenv` uses sparse solvers (RSpectra), hence eigenvector, Katz, hub, authority and random walk centralities scale to large networks. If the leading eigenvalue of a symmetric matrix is degenerate, the result is now well defined.
+* PageRank does not build the dense transition matrix; Katz solves a linear system instead of inverting a matrix.
+* `diagR`, global and local clustering, and triangles do not allocate dense matrices.
+
 # muxViz v3.1: The R package
 
 ## Major changes

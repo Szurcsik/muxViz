@@ -27,7 +27,7 @@
 #'
 #' @param Layers scalar, number of layers, number of layers
 #' @param OmegaParameter scalar, weight of links (future inter-layer links)
-#' @param MultisliceType "ordered": chain, undirected; "categorical": all-to-all, undirected; "temporal": chain, directed
+#' @param MultisliceType "ordered" (or its synonym "ordinal"): chain, undirected; "categorical": all-to-all, undirected; "temporal": chain, directed
 #' @return
 #' Tensor matrix.
 #' @export
@@ -36,7 +36,7 @@ BuildLayersTensor <-
     MultisliceType <- tolower(MultisliceType)
     M <- Matrix::Matrix(0, Layers, Layers, sparse = T)
     if (Layers > 1) {
-      if (MultisliceType == "ordered") {
+      if (MultisliceType %in% c("ordered", "ordinal")) {
         M <-
           (diagR(ones(1, Layers - 1), Layers, 1) + diagR(ones(1, Layers - 1), Layers, -1)) *
           OmegaParameter
@@ -44,6 +44,11 @@ BuildLayersTensor <-
         M <- (ones(Layers, Layers) - speye(Layers)) * OmegaParameter
       } else if (MultisliceType == "temporal") {
         M <- (diagR(ones(1, Layers - 1), Layers, 1)) * OmegaParameter
+      } else {
+        stop(
+          "BuildLayersTensor:ERROR! Unknown MultisliceType '", MultisliceType,
+          "'. Use 'ordered' (or 'ordinal'), 'categorical' or 'temporal'."
+        )
       }
     } else {
       M <- 0
@@ -250,12 +255,7 @@ GetAggregateNetworkFromSupraAdjacencyMatrix <-
     Aggregate <-
       GetAggregateMatrixFromSupraAdjacencyMatrix(SupraAdjacencyMatrix, Layers, Nodes)
 
-    if (sum(abs(Aggregate - Matrix::t(Aggregate))) == 0) {
-      return(igraph::as.undirected(igraph::graph.adjacency(Aggregate, weighted =
-                                                             T)))
-    } else {
-      return(igraph::graph.adjacency(Aggregate, weighted = T))
-    }
+    return(.GraphFromMatrix(Aggregate))
   }
 
 #' Get aggregate Matrix from network List
@@ -265,10 +265,7 @@ GetAggregateNetworkFromSupraAdjacencyMatrix <-
 #' @return Aggregate matrix
 #' @export
 GetAggregateMatrixFromNetworkList <- function(g.list) {
-  W <- Matrix::sparseMatrix(
-    igraph::gorder(g.list[[1]]),
-    igraph::gorder(g.list[[1]])
-  )
+  W <- .EmptySparse(igraph::gorder(g.list[[1]]))
 
   for (g in g.list) {
     if (!is.null(igraph::E(g)$weight)) {
@@ -288,24 +285,7 @@ GetAggregateMatrixFromNetworkList <- function(g.list) {
 #' @return Aggregate network
 #' @export
 GetAggregateNetworkFromNetworkList <- function(g.list) {
-  W <- Matrix::sparseMatrix(
-    igraph::gorder(g.list[[1]]),
-    igraph::gorder(g.list[[1]])
-  )
-
-  for (g in g.list) {
-    if (!is.null(igraph::E(g)$weight)) {
-      W <- W + igraph::as_adjacency_matrix(g, attr = "weight")
-    } else {
-      W <- W + igraph::as_adjacency_matrix(g)
-    }
-  }
-
-  if (sum(W - Matrix::t(W)) == 0) {
-    return(igraph::as.undirected(igraph::graph.adjacency(W, weighted = T)))
-  } else {
-    return(igraph::graph.adjacency(W, weighted = T))
-  }
+  return(.GraphFromMatrix(GetAggregateMatrixFromNetworkList(g.list)))
 }
 
 
@@ -372,38 +352,65 @@ SolveEigenvalueProblem <- function(Matrix) {
 #' @return The eigenvector of largest eigenvalue, the largest eigenvalue
 #' @export
 GetLargestEigenv <- function(Matrix) {
-  #we must distinguish between symmetric and non-symmetric matrices to have correct results
-  # still to do for further improvements
-  # tmp <- RSpectra::eigs(Matrix, 1, which = "LM")
-  tmp <- eigen(Matrix, only.values = F)
-  lm <- which.max(Re(tmp$values[abs(Im(tmp$values)) < 1e-6]))
-  tmp$vectors <- tmp$vectors[, lm]
-  tmp$values <- tmp$values[lm]
+  n <- nrow(Matrix)
+  sparse <- .AsSparse(Matrix)
+
+  # symmetric and non-symmetric matrices require different solvers
+  if (.IsSymmetric(sparse)) {
+    res <- .LeadingEigenSymmetric(sparse, n)
+    if (is.null(res)) {
+      .CheckDenseFallback(n)
+      res <- .LeadingEigenSymmetricDense(sparse)
+    }
+    return(list(QMatrix = .CleanEigenvector(res$vector), LMatrix = res$value))
+  }
+
+  vector <- NULL
+  if (n > .DENSE_EIGEN_MAX) {
+    # The eigenvalue with largest real part is what we need, unless it is complex:
+    # this never happens for non-negative matrices (Perron-Frobenius)
+    tmp <- .TryEigs(RSpectra::eigs, sparse, n, k = 1, which = "LR",
+                    start = rep(1 / sqrt(n), n))
+    if (!is.null(tmp) && abs(Im(tmp$values[1])) < 1e-6) {
+      vector <- tmp$vectors[, 1]
+      value <- tmp$values[1]
+    } else {
+      .CheckDenseFallback(n)
+    }
+  }
+
+  if (is.null(vector)) {
+    tmp <- eigen(as.matrix(sparse), symmetric = FALSE)
+    # position in the full spectrum of the largest among real eigenvalues
+    real.ids <- which(abs(Im(tmp$values)) < 1e-6)
+    if (length(real.ids) == 0) {
+      stop("GetLargestEigenv:ERROR! The matrix has no real eigenvalues.")
+    }
+    lm <- real.ids[which.max(Re(tmp$values[real.ids]))]
+    vector <- tmp$vectors[, lm]
+    value <- tmp$values[lm]
+  }
+
   # The result of some computation might return complex numbers with 0 imaginary part
   # If this is the case, we fix it, otherwise a warning is risen
-  if (all(Im(tmp$vectors) == 0)) {
-    tmp$vectors <- Re(tmp$vectors)
+  if (all(abs(Im(vector)) < 1e-8)) {
+    vector <- Re(vector)
   } else {
-    cat("Warning! Complex numbers in the leading eigenvector.\n")
+    warning("Complex numbers in the leading eigenvector: using the real part.")
+    vector <- Re(vector)
   }
 
-  if (all(Im(tmp$values) == 0)) {
-    tmp$values <- Re(tmp$values)
-  } else {
-    cat("Warning! Complex numbers in the leading eigenvalue.\n")
+  return(list(QMatrix = .CleanEigenvector(vector), LMatrix = Re(value)))
+}
+
+#' @noRd
+.CheckDenseFallback <- function(n) {
+  if (n > .DENSE_FALLBACK_MAX) {
+    stop(
+      "GetLargestEigenv:ERROR! The iterative solver did not converge, and the matrix (order ",
+      n, ") is too large for a dense decomposition."
+    )
   }
-
-  #check if the eigenvector has all negative components.. in that case we change the sign
-  #first, set to zero everything that is so small that can create problems even if it compatible with zero
-  tmp$vectors[Matrix::which(tmp$vectors > -1e-12 & tmp$vectors < 1e-12)] <- 0
-  #now verify that all components are negative and change sign
-  if (all(tmp$vectors[Matrix::which(tmp$vectors != 0)] < 0)) {
-    tmp$vectors <- -tmp$vectors
-  }
-
-  return(list(QMatrix = tmp$vectors, LMatrix = tmp$values))
-
-  # remind to return a column vector result.. check always that returned result is compatible with original octave result
 }
 
 #' Binarize a matrix
@@ -700,15 +707,10 @@ GetJensenShannonDivergence <-
 GetGlobalNumberTriangles <-
   function(SupraAdjacencyMatrix, Layers, Nodes) {
 
-    if (sum(abs(SupraAdjacencyMatrix - Matrix::t(SupraAdjacencyMatrix))) != 0) {
-      num <-
-        traceR((SupraAdjacencyMatrix %*% SupraAdjacencyMatrix) %*% SupraAdjacencyMatrix)
-    } else {
-      #undirected edges requires to account for multiple ways to produce the same triangle
-      num <-
-        traceR((SupraAdjacencyMatrix %*% SupraAdjacencyMatrix) %*% SupraAdjacencyMatrix) /
-        6
-    }
+    # tr(A^3) counts closed walks. A directed triangle is counted once for each of
+    # its 3 starting nodes; an undirected one also for the 2 directions.
+    multiplicity <- if (.IsSymmetric(SupraAdjacencyMatrix)) 6 else 3
+    num <- .TraceCube(SupraAdjacencyMatrix) / multiplicity
     return(num)
   }
 
@@ -728,13 +730,14 @@ GetGlobalNumberTriangles <-
 #' @export
 GetAverageGlobalClustering <-
   function(SupraAdjacencyMatrix, Layers, Nodes) {
-    FMatrix <- ones(Nodes * Layers, Nodes * Layers) - speye(Nodes * Layers)
-    num <-
-      traceR((SupraAdjacencyMatrix %*% SupraAdjacencyMatrix) %*% SupraAdjacencyMatrix)
+    A <- .AsSparse(SupraAdjacencyMatrix)
+    num <- .TraceCube(A)
+    # tr(A F A), with F = 1 - I, is computed without building the dense matrix F:
+    # tr(A 1 1' A) - tr(A A)
     den <-
-      traceR((SupraAdjacencyMatrix %*% FMatrix) %*% SupraAdjacencyMatrix)
+      sum(Matrix::colSums(A) * Matrix::rowSums(A)) - sum(A * Matrix::t(A))
 
-    return(num / (max(SupraAdjacencyMatrix) * den))
+    return(num / (max(A) * den))
   }
 
 
@@ -755,27 +758,23 @@ GetAverageGlobalClustering <-
 #'     \href{https://doi.org/10.1103/PhysRevX.3.041022}{doi 10.1103/PhysRevX.3.041022}
 #' @export
 GetLocalClustering <- function(SupraAdjacencyMatrix, Layers, Nodes) {
-  FMatrix <- ones(Nodes * Layers, Nodes * Layers) - speye(Nodes * Layers)
-  M3 <-
-    (SupraAdjacencyMatrix %*% SupraAdjacencyMatrix) %*% SupraAdjacencyMatrix
-  F3 <- (SupraAdjacencyMatrix %*% FMatrix) %*% SupraAdjacencyMatrix
+  A <- .AsSparse(SupraAdjacencyMatrix)
+  # P sums over the replicas of each physical node: the coefficient is the ratio
+  # of the diagonals of P' (A A A) P and P' (A F A) P, with F = 1 - I.
+  # Neither the full products nor the dense matrix F are built.
+  P <- kron(Matrix::Matrix(1, Layers, 1, sparse = TRUE), speye(Nodes))
+  PA <- Matrix::t(P) %*% A
+  AP <- A %*% P
 
+  num <- Matrix::rowSums((PA %*% A) * Matrix::t(AP))
+  den <-
+    Matrix::rowSums(PA) * Matrix::colSums(AP) -
+    Matrix::rowSums(PA * Matrix::t(AP))
 
-  blocks.num <- SupraAdjacencyToBlockTensor(M3, Layers, Nodes)
-  blocks.den <- SupraAdjacencyToBlockTensor(F3, Layers, Nodes)
+  clus <- cbind(as.numeric(num / den))
 
-  B.num <- zeros(Nodes, Nodes)
-  B.den <- zeros(Nodes, Nodes)
-  for (i in 1:Layers) {
-    for (j in 1:Layers) {
-      B.num <- B.num + blocks.num[[i, j]]
-      B.den <- B.den + blocks.den[[i, j]]
-    }
-  }
-
-  clus <- cbind(diag(B.num) / diag(B.den))
-
-  if (any(clus > 1 | clus < 0)) {
+  # NaN: nodes with less than two neighbors, for which it is not defined
+  if (any(clus > 1 + 1e-12 | clus < 0, na.rm = TRUE)) {
     stop(
       "GetLocalClustering:ERROR! Impossible clustering coefficients. Aborting process."
     )
@@ -816,30 +815,25 @@ GetAverageGlobalOverlapping <-
     NodesTensor <-
       SupraAdjacencyToNodesTensor(SupraAdjacencyMatrix, Layers, Nodes)
 
-    O <- pmin(NodesTensor[[1]], NodesTensor[[2]])
-    NormTotal <- sum(sum(NodesTensor[[1]]))
+    O <- NodesTensor[[1]]
+    NormTotal <- sum(NodesTensor[[1]])
 
-    if (Layers > 2) {
-      #assuming that LayerTensor is an undirected clique
-      for (l in 2:Layers) {
-        if (fastBinary) {
-          O <- O * NodesTensor[[l]]
-        } else {
-          O <- pmin(O, NodesTensor[[l]])
-        }
-        NormTotal <- NormTotal + sum(sum(NodesTensor[[l]]))
+    #assuming that LayerTensor is an undirected clique
+    for (l in 2:Layers) {
+      if (fastBinary) {
+        O <- O * NodesTensor[[l]]
+      } else {
+        O <- pmin(O, NodesTensor[[l]])
       }
+      NormTotal <- NormTotal + sum(NodesTensor[[l]])
     }
 
     if (fastBinary) {
       O <- O > 0
     }
 
-    AvGlobOverl <- Layers * sum(sum(O)) / NormTotal
-
-    if (sum(SupraAdjacencyMatrix - Matrix::t(SupraAdjacencyMatrix)) == 0) {
-      AvGlobOverl <- AvGlobOverl / 2
-    }
+    # both sums count undirected links twice, no correction is required
+    AvGlobOverl <- Layers * sum(O) / NormTotal
 
     return(AvGlobOverl)
   }
@@ -1469,16 +1463,11 @@ GetMultiKatzCentrality <-
     tmp <- GetLargestEigenv(Matrix::t(SupraAdjacencyMatrix))
     LeadingEigenvalue <- tmp$LMatrix
 
-    #Katz kernel tensor
-    deltaTensor <- kron(speye(Nodes), speye(Layers))
-
     #this ensures convergence of the Katz kernel tensor
     a <- 0.99999 / abs(LeadingEigenvalue)
 
-    KatzKernelTensor <- inv(deltaTensor - a * SupraAdjacencyMatrix)
-
-    KatzCentralitySupraVector <-
-      KatzKernelTensor %*% ones(Nodes * Layers, 1)
+    # solve the linear system, instead of inverting the (dense) Katz kernel tensor
+    KatzCentralitySupraVector <- .SolveKatz(.AsSparse(SupraAdjacencyMatrix), a)
     CentralityVector <-
       sumR(reshapeR(KatzCentralitySupraVector, Nodes, Layers), 2)
     CentralityVector <- CentralityVector / max(CentralityVector)
@@ -1529,15 +1518,9 @@ GetMultiEigenvectorCentrality <-
 #' @export
 GetMultiHubCentrality <-
   function(SupraAdjacencyMatrix, Layers, Nodes) {
-    #build the A A'
-    SupraMatrix <- SupraAdjacencyMatrix %*% Matrix::t(SupraAdjacencyMatrix)
-
-    #we pass the matrix to get the right eigenvectors
-    #to deal with the possible degeneracy of the leading eigenvalue, we add an eps to the matrix
-    #this ensures that we can apply the Perron-Frobenius theorem to say that there is a unique
-    #leading eigenvector. Here we add eps, a very very small number (<1e-8, generally)
-    tmp <- GetLargestEigenv(SupraMatrix + 1e-16)
-    LeadingEigenvector <- tmp$QMatrix
+    # hubs: leading eigenvector of A A'
+    LeadingEigenvector <-
+      .LeadingSingularVector(Matrix::t(.AsSparse(SupraAdjacencyMatrix)))
 
     CentralityVector <-
       sumR(reshapeR(LeadingEigenvector, Nodes, Layers), 2)
@@ -1562,15 +1545,9 @@ GetMultiHubCentrality <-
 #' @export
 GetMultiAuthCentrality <-
   function(SupraAdjacencyMatrix, Layers, Nodes) {
-    #build the A' A
-    SupraMatrix <- Matrix::t(SupraAdjacencyMatrix) %*% SupraAdjacencyMatrix
-
-    #we pass the matrix to get the right eigenvectors
-    #to deal with the possible degeneracy of the leading eigenvalue, we add an eps to the matrix
-    #this ensures that we can apply the Perron-Frobenius theorem to say that there is a unique
-    #leading eigenvector. Here we add eps, a very very small number (<1e-8, generally)
-    tmp <- GetLargestEigenv(SupraMatrix + 1e-16)
-    LeadingEigenvector <- tmp$QMatrix
+    # authorities: leading eigenvector of A' A
+    LeadingEigenvector <-
+      .LeadingSingularVector(.AsSparse(SupraAdjacencyMatrix))
 
     CentralityVector <-
       sumR(reshapeR(LeadingEigenvector, Nodes, Layers), 2)
@@ -1587,22 +1564,25 @@ GetMultiAuthCentrality <-
 #' @param SupraAdjacencyMatrix the supra-adjacency matrix
 #' @param Layers scalar, number of layers
 #' @param Nodes scalar, number of nodes
+#' @param Combine string, how to combine the values of a node across layers: "max" (default) or "min"
 #' @return
 #' Vector of K-core centralities
 #' @export
 GetMultiKCoreCentrality <-
-  function(SupraAdjacencyMatrix, Layers, Nodes) {
-    #calculate centrality in each layer separately and then get the max per node
+  function(SupraAdjacencyMatrix, Layers, Nodes, Combine = c("max", "min")) {
+    Combine <- match.arg(Combine)
+    #calculate centrality in each layer separately and then combine them per node
     kcore.table <- matrix(0, nrow = Nodes, ncol = Layers)
     NodesTensor <-
       SupraAdjacencyToNodesTensor(SupraAdjacencyMatrix, Layers, Nodes)
 
     for (l in 1:Layers) {
-      g.tmp <- igraph::graph.adjacency(NodesTensor[[l]], weighted = T)
-      kcore.table[, l] <- igraph::graph.coreness(g.tmp, mode = "all")
+      # undirected layers must be undirected graphs, otherwise each edge is counted twice
+      g.tmp <- .GraphFromMatrix(NodesTensor[[l]])
+      kcore.table[, l] <- igraph::coreness(g.tmp, mode = "all")
     }
 
-    CentralityVector <- apply(kcore.table, 1, min)
+    CentralityVector <- apply(kcore.table, 1, Combine)
     return(CentralityVector)
   }
 
@@ -1743,54 +1723,51 @@ BuildSupraTransitionMatrixFromSupraAdjacencyMatrix <-
       rm(tmp)
       # main diagonal
       # P^{\alpha \alpha}_{ii} = D_I^{\alpha \alpha} / \lambda_{max}
-      SupraTransitionMatrix <- 1 / LeadingEigenvalue * diagR(1 / LeadingEigenvector, Order, 0) %*%
+      SupraTransitionMatrix <- (1 / LeadingEigenvalue) * diagR(1 / LeadingEigenvector, Order, 0) %*%
         SupraAdjacencyMatrix %*% diagR(LeadingEigenvector, Order, 0)
     }
 
     if (Type == "physical") {
       # istantaneous propagation among replicas
-      # two factors determine transitions
-      # ---
-      # 1. separate $S_{i, \alpha}$ and $s_{i, \alpha}$
-      #    assumption: no self-loops in the ech layer network
+      # two factors determine transitions from (i, alpha) to (j, beta):
+      # 1. the switch to layer beta, with probability D_i^{\alpha \beta} / S_{i, \alpha}
+      #    assumption: no self-loops in each layer network
       #    D_i^{\alpha \alpha} = 0 no cost of switching for the same layer
-      # strength of vertices discarding inter-layer connections
-      strengthList <- lapply(1:Layers, function(alpha) {
-        is <- (alpha - 1) * Nodes + 1:Nodes
-        # SupraAdjacencyMatrix[is, is] %*% u
-        # the following line is faster
-        rowSums(SupraAdjacencyMatrix[is, is])
-      });
-      # nodes strengths WITHOUT inter-layer connections, i.e.
-      # $s_{i \alpha}~\forall i, \alpha$
-      # StrengthVector <- do.call("rbind", strengthList)
-      # or column vector
-      StrengthVector <- Matrix::Matrix(unlist(strengthList), nrow = Order,
-                                       ncol = 1)
-      # $S_{i, \alpha} = supraS - s_{i, \alpha}$
-      CouplingStrengthVector <- SupraStrengthMatrix - StrengthVector
-      # nodes strength wrt intra- and inter-layers connections
-      SupraStrengthMatrix[SupraStrengthMatrix > 0] <-
-        1. / CouplingStrengthVector[CouplingStrengthVector > 0]
-
-      # count nodes that are isolated in some layer (without inter-layer links)
-      in_layer_disconnected_count <- length(StrengthVector[StrengthVector == 0])
-      StrengthVector[StrengthVector > 0] <- 1. / StrengthVector[StrengthVector > 0]
-      # allocate matrix of zeros
-      SupraTransitionMatrix <- Matrix::Matrix(0, nrow = Order, ncol = Order,
-                                              sparse = TRUE)
+      # 2. a classical random walk step in layer beta, W^{\beta}_{ij} / s_{i, \beta}.
+      #    If node i is isolated in layer beta, the walker waits there
+      Steps <- vector("list", Layers)
+      blocks <- lapply(1:Layers, function(l) (l - 1) * Nodes + 1:Nodes)
+      SwitchingBlocks <- matrix(list(), Layers, Layers)
       for (alpha in 1:Layers) {
         for (beta in 1:Layers) {
-          is <- (alpha - 1) * Nodes + 1:Nodes
-          js <- (beta - 1) * Nodes + 1:Nodes
-
-          SupraTransitionMatrix[is, js] <-
-            SupraAdjacencyMatrix[js, js] *
-            diag(SupraAdjacencyMatrix[is, js]) *
-            StrengthVector[js] * SupraStrengthMatrix[is]
-          diag(SupraTransitionMatrix[is, js]) <- 0
+          SwitchingBlocks[[alpha, beta]] <-
+            if (alpha == beta) {
+              rep(0, Nodes)
+            } else {
+              Matrix::diag(SupraAdjacencyMatrix[blocks[[alpha]], blocks[[beta]]])
+            }
         }
+        Intra <- .AsSparse(SupraAdjacencyMatrix[blocks[[alpha]], blocks[[alpha]]])
+        Matrix::diag(Intra) <- 0
+        Steps[[alpha]] <-
+          .RowNormalize(Intra) +
+          Matrix::Diagonal(x = as.numeric(Matrix::rowSums(Intra) == 0))
       }
+      # $S_{i, \alpha}$, the strength of inter-layer connections only
+      CouplingStrength <- unlist(lapply(1:Layers, function(alpha)
+        Reduce("+", SwitchingBlocks[alpha, ])))
+      if (any(CouplingStrength == 0 & as.numeric(SupraStrengthMatrix) > 0)) {
+        stop(
+          "BuildSupraTransitionMatrixFromSupraAdjacencyMatrix:ERROR! The 'physical' random walk requires that nodes with intra-layer links are also coupled to other layers."
+        )
+      }
+      InvCoupling <- ifelse(CouplingStrength > 0, 1 / CouplingStrength, 0)
+      SupraTransitionMatrix <-
+        do.call(rbind, lapply(1:Layers, function(alpha)
+          do.call(cbind, lapply(1:Layers, function(beta)
+            Matrix::Diagonal(x = SwitchingBlocks[[alpha, beta]] *
+                               InvCoupling[blocks[[alpha]]]) %*% Steps[[beta]]))))
+      SupraTransitionMatrix <- .AsSparse(SupraTransitionMatrix)
     }
 
     if (Type == "relaxed-physical") {
@@ -1891,19 +1868,6 @@ BuildSupraTransitionMatrixFromSupraAdjacencyMatrix <-
         # cat(paste0(" #Using self-loops for isolated nodes\n"))
         # diag(SupraTransitionMatrix)[DisconnectedNodes.ids] <- 1
         Matrix::diag(SupraTransitionMatrix)[DisconnectedNodes.ids] <- 1
-        if (in_layer_disconnected_count > 0) {
-          # there are also nodes that are isolated in some layer(s)
-          # i.e. such that $s_{i, \alpha} = 0}
-          in_layer_disconnected_ids <- Matrix::which(StrengthVector == 0)
-          for (beta in 1:Layers) {
-            is <- (beta - 1) * Nodes + (in_layer_disconnected_ids %% Nodes)
-            if (length(is) == 1) {
-              SupraTransitionMatrix[is, in_layer_disconnected_ids] <- 1 / CouplingStrengthVector[is]
-            } else {
-              Matrix::diag(SupraTransitionMatrix[is, in_layer_disconnected_ids]) <- 1 / CouplingStrengthVector[is]
-            }
-          }
-        }
       }
       if (Type == "relaxed-physical") {
         # diag(SupraTransitionMatrix)[DisconnectedNodes.ids] <- 1
@@ -1923,21 +1887,6 @@ BuildSupraTransitionMatrixFromSupraAdjacencyMatrix <-
     } else {
       # i.e. DisconnectedNode == 0
       # we still have to correct for in-layer disconnected nodes
-      if (Type == "physical") {
-        if (in_layer_disconnected_count > 0) {
-          # there are also nodes that are isolated in some layer(s)
-          # i.e. such that $s_{i, \alpha} = 0}
-          in_layer_disconnected_ids <- Matrix::which(StrengthVector == 0)
-          for (beta in 1:Layers) {
-            is <- (beta - 1) * Nodes + (in_layer_disconnected_ids %% Nodes)
-            if (length(is) == 1) {
-              SupraTransitionMatrix[is, in_layer_disconnected_ids] <- 1 / CouplingStrengthVector[is]
-            } else {
-              Matrix::diag(SupraTransitionMatrix[is, in_layer_disconnected_ids]) <- 1 / CouplingStrengthVector[is]
-            }
-          }
-        }
-      }
       if (Type == "relaxed-physical") {
         if (in_layer_disconnected_count > 0) {
           # there are also nodes that are isolated in some layer(s)
@@ -1958,20 +1907,15 @@ BuildSupraTransitionMatrixFromSupraAdjacencyMatrix <-
         alpha * SupraTransitionMatrix + (1 - alpha) / Order
     }
 
-    # reset counter of disconnected nodes
-    # no more disconnected nodes
-    DisconnectedNodes <- 0
 
-
-    # check stochasticity of transition matrix, equivalently
-    # if sum_k (sum_l supraA[k, l]) == NL
-    if (abs(sumR(sumR(SupraTransitionMatrix, 2), 1) - Order + DisconnectedNodes) > 1e-6) {
+    # check stochasticity of transition matrix
+    # the check is done for each row: errors can compensate in the total sum
+    RowError <- max(abs(Matrix::rowSums(SupraTransitionMatrix) - 1))
+    if (!is.finite(RowError) || RowError > 1e-6) {
       stop(
         paste(
           "  BuildSupraTransitionMatrixFromSupraAdjacencyMatrix: ERROR! Problems in building the supra-transition matrix -> ",
-          abs(sumR(sumR(
-            SupraTransitionMatrix, 2
-          ), 1) - Order + DisconnectedNodes),
+          RowError,
           ". Aborting process."
         )
       )
@@ -2172,26 +2116,31 @@ GetMultiRWCentrality <-
            Nodes,
            Type = "classical",
            Method = "multilayer") {
-    SupraTransitionMatrix <- BuildSupraTransitionMatrixFromSupraAdjacencyMatrix(
-      SupraAdjacencyMatrix, Layers, Nodes, Type = Type
-    )
-
-    # we pass the transpose of the transition matrix to get the left eigenvectors
-    tmp <- GetLargestEigenv(Matrix::t(SupraTransitionMatrix))
-    LeadingEigenvector <- tmp$QMatrix
-    LeadingEigenvalue <- tmp$LMatrix
-
-    if (abs(LeadingEigenvalue - 1) > 1e-6) {
-      stop(
-        paste(
-          "  GetRWOverallOccupationProbability: ERROR! Expected leading eigenvalue equal to 1, obtained",
-          LeadingEigenvalue,
-          ". Aborting process."
-        )
+    if (tolower(Type) == "pagerank") {
+      # teleportation makes the transition matrix dense: do not build it
+      CentralityVector <- .PageRankVector(.AsSparse(SupraAdjacencyMatrix))
+    } else {
+      SupraTransitionMatrix <- BuildSupraTransitionMatrixFromSupraAdjacencyMatrix(
+        SupraAdjacencyMatrix, Layers, Nodes, Type = Type
       )
-    }
 
-    CentralityVector <- LeadingEigenvector / sum(LeadingEigenvector)
+      # we pass the transpose of the transition matrix to get the left eigenvectors
+      tmp <- GetLargestEigenv(Matrix::t(SupraTransitionMatrix))
+      LeadingEigenvector <- tmp$QMatrix
+      LeadingEigenvalue <- tmp$LMatrix
+
+      if (abs(LeadingEigenvalue - 1) > 1e-6) {
+        stop(
+          paste(
+            "  GetRWOverallOccupationProbability: ERROR! Expected leading eigenvalue equal to 1, obtained",
+            LeadingEigenvalue,
+            ". Aborting process."
+          )
+        )
+      }
+
+      CentralityVector <- LeadingEigenvector / sum(LeadingEigenvector)
+    }
 
     if (Method == "multilayer") {
       CentralityVector <- sumR(reshapeR(CentralityVector, Nodes, Layers), 2)
@@ -2240,70 +2189,39 @@ GetMultiPageRankCentrality <-
 #' @export
 GetConnectedComponents <-
   function(SupraAdjacencyMatrix, Layers, Nodes) {
+    # only the presence of links matters here. Weights must not be passed to igraph
+    # as they are: without weighted=TRUE they are taken as numbers of parallel edges
+    links <- Matrix::summary(.AsSparse(SupraAdjacencyMatrix))
     g <-
-      igraph::as.undirected(igraph::graph.adjacency(SupraAdjacencyMatrix))
-    clu <- igraph::components(g)
-    Components <- as.numeric(clu$membership)
-    ComponentsSize <- as.numeric(clu$csize)
-
-    #first we have to check if the same entity is assigned to the same component
-    #eg, if node A in layer 1 is assigned to component 1 and node A in layer 2 is assigned to component 2
-    #then it makes no sense to collapse the information: if they are a unique entity, the nodes
-    #should be assigned to the same component, and this happens if they are interconnected or
-    #if some of the replicas are isolated components while the others are interconnected
+      igraph::make_graph(as.vector(rbind(links$i, links$j)),
+                         n = Layers * Nodes,
+                         directed = FALSE)
+    Components <- as.numeric(igraph::components(g)$membership)
 
     if (Layers > 1) {
-      newComponents <- rep(0, Nodes)
-      for (n in 1:Nodes) {
-        comp <- Components[n]  #the component assigned to n in layer 1
-        newComponents[n] <- comp
-
-        for (l in 2:Layers) {
-          ctmp <- Components[(l - 1) * Nodes + n]
-          if (ctmp != comp) {
-            #check if it is isolated
-            if (ComponentsSize[ctmp] != 1 &&
-                ComponentsSize[comp] != 1) {
-              cat("  Impossible to find meaningful connected components\n")
-              cat(
-                paste(
-                  "  Node",
-                  n,
-                  "in layer 1 is in component",
-                  comp,
-                  "(size",
-                  ComponentsSize[comp],
-                  ") while\n"
-                )
-              )
-              cat(
-                paste(
-                  "  Node",
-                  n,
-                  "(abs id:",
-                  (l - 1) * Nodes + n,
-                  ") in layer",
-                  l,
-                  "is in component",
-                  ctmp,
-                  "(size",
-                  ComponentsSize[ctmp],
-                  ")\n"
-                )
-              )
-              cat("  Aborting process.\n")
-            }
-          }
-        }
+      # The replicas of a node are a unique entity, therefore the components they
+      # belong to are merged: this is done by finding the components of the network
+      # whose links connect each physical node to the components of its replicas
+      nodes <- rep(1:Nodes, Layers)
+      ComponentsSize <- tabulate(Components)
+      ambiguous <- tapply(Components, nodes, function(x)
+        length(unique(x[ComponentsSize[x] > 1])) > 1)
+      if (any(ambiguous)) {
+        message(
+          "GetConnectedComponents: ", sum(ambiguous),
+          " node(s) belong to components that are not interconnected across layers. ",
+          "Replicas are the same entity: merging these components."
+        )
       }
-
-      Components <- rep(0, Nodes)
-      comps <- unique(newComponents)
+      merged <-
+        igraph::components(igraph::make_graph(
+          as.vector(rbind(nodes, Nodes + Components)),
+          n = Nodes + length(ComponentsSize),
+          directed = FALSE
+        ))$membership[1:Nodes]
 
       #readjust the components label
-      for (i in 1:length(comps)) {
-        Components[which(newComponents == comps[i])] <- i
-      }
+      Components <- as.numeric(match(merged, unique(merged)))
     }
 
     return(Components)
@@ -2532,6 +2450,8 @@ GetMultilayerReducibility <-
 #'   \href{https://doi.org/10.1088/1367-2630/17/7/073029}{doi 10.1088/1367-2630/17/7/073029}
 #' @export
 GetMonoplexTriads <- function(g) {
+  # directions are neglected
+  g <- .AsUndirected(g)
   #triangles with node IDs
   triangles <- igraph::cliques(g, min = 3, max = 3)
   #sort the IDs for removing duplicates later
@@ -2571,6 +2491,11 @@ GetMultiplexTriadsFromNetworkList <-
       cat("+ Building aggregate network...\n")
       g.agg <- GetAggregateNetworkFromNetworkList(g.list)
     }
+
+    # triads are defined regardless of edge directions, and the random expectation
+    # below counts undirected edges
+    g.list <- lapply(g.list, .AsUndirected)
+    g.agg <- .AsUndirected(g.agg)
 
     if (verbose)
       cat("+ Analyzing triads...\n")
@@ -2641,19 +2566,14 @@ SupraAdjacencyToNetworkList <-
     NodesTensor <-
       SupraAdjacencyToNodesTensor(SupraAdjacencyMatrix, Layers, Nodes)
 
-    flag_directed <- F
-    if (sum(SupraAdjacencyMatrix - Matrix::t(SupraAdjacencyMatrix)) != 0) {
-      flag_directed <- T
-    }
+    # only intra-layer links matter: directed inter-layer links (e.g. a temporal
+    # network) do not make the layers directed
+    flag_directed <- !all(vapply(NodesTensor, .IsSymmetric, logical(1)))
 
     g.list <- list()
     for (l in 1:Layers) {
       if (!flag_directed) {
-        g.list[[l]] <-
-          igraph::as.undirected(
-            igraph::graph_from_adjacency_matrix(NodesTensor[[l]], weighted = T, mode =
-                                                  "undirected")
-          )
+        g.list[[l]] <- .GraphFromMatrix(NodesTensor[[l]])
       } else {
         g.list[[l]] <-
           igraph::graph_from_adjacency_matrix(NodesTensor[[l]], weighted = T, mode =
@@ -3653,6 +3573,10 @@ GetMultilayerMotifsFromNetworkList <-
     mergedEdgelist <- data.frame()
     layerLabels <- NULL
 
+    if (!isDirected) {
+      g.list <- lapply(g.list, .AsUndirected)
+    }
+
     for (l in 1:Layers) {
       edges <- igraph::get.edgelist(g.list[[l]])
       mergedEdgelist <-
@@ -4118,7 +4042,7 @@ GetMultilayerCommunities_Infomap <-
                          SupraAdjacencyMatrix,
                          Layers,
                          Nodes,
-                         FALSE
+                         isDirected
                        )
 
     # write in the Infomap multilayer format for general multilayer networks

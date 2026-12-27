@@ -150,6 +150,25 @@ multiplot.row <-
     }
   }
 
+#' Network used to calculate the layout: undirected aggregate, with compressed weights
+#'
+#' Weights must be passed explicitly to igraph, otherwise they are interpreted as
+#' numbers of parallel edges and the network explodes (a link of weight 10000 would
+#' become 10000 links). The logarithm prevents few heavy links from dominating the
+#' layout; dividing by the median makes it independent of the unit of measure.
+#' @noRd
+.GetLayoutNetwork <- function(g.list) {
+  W <- abs(GetAggregateMatrixFromNetworkList(g.list))
+  g <- .GraphFromMatrix(W + Matrix::t(W))
+  w <- igraph::E(g)$weight
+  if (length(w) > 0) {
+    igraph::E(g)$weight <- log2(1 + w / stats::median(w))
+  } else {
+    igraph::E(g)$weight <- numeric(0)
+  }
+  return(g)
+}
+
 #' layoutMultiplex
 #'
 #' @param g.list list of networks
@@ -165,28 +184,21 @@ layoutMultiplex <-
            layout = "fr",
            ggplot.format = F,
            box = T) {
-    lay <- NULL
-    if (layout == "fr") {
-      lay <-
-        igraph::layout_with_fr(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else if (layout == "drl") {
-      lay <-
-        igraph::layout_with_drl(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else if (layout == "auto") {
-      lay <-
-        igraph::layout_nicely(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else if (layout == "kk") {
-      lay <-
-        igraph::layout_with_kk(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else if (layout == "comp") {
-      lay <-
-        igraph::layout_components(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else if (layout == "dh") {
-      lay <-
-        igraph::layout_with_dh(igraph::graph_from_adjacency_matrix(GetAggregateMatrixFromNetworkList(g.list)))
-    } else {
+    # links are weighted for force-directed algorithms...
+    g.weighted <- .GetLayoutNetwork(g.list)
+    # ...but not where weights are ignored, or are interpreted as distances
+    g.binary <- igraph::delete_edge_attr(g.weighted, "weight")
+
+    lay <- switch(
+      layout,
+      fr = igraph::layout_with_fr(g.weighted),
+      drl = igraph::layout_with_drl(g.weighted),
+      auto = igraph::layout_nicely(g.weighted),
+      kk = igraph::layout_with_kk(g.binary),
+      comp = igraph::layout_components(g.binary),
+      dh = igraph::layout_with_dh(g.binary),
       stop("Not a valid layout algorithm!")
-    }
+    )
     
     if (box) {
       lay[, 1] <-
@@ -524,6 +536,9 @@ plot_multiplex3D <-
     
     if (show.aggregate) {
       g.aggr <- GetAggregateNetworkFromNetworkList(g.list)
+      if (as.undirected) {
+        g.aggr <- .AsUndirected(g.aggr)
+      }
       
       if (node.size.values == "auto") {
         igraph::V(g.aggr)$size <- 3 * node.size.scale[l] * sqrt(igraph::strength(g.aggr))

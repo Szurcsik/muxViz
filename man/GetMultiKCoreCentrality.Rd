@@ -4,7 +4,12 @@
 \alias{GetMultiKCoreCentrality}
 \title{Calculates Multi-KCore Centrality. Computes centrality in each layer separately and then get the max per node.}
 \usage{
-GetMultiKCoreCentrality(SupraAdjacencyMatrix, Layers, Nodes)
+GetMultiKCoreCentrality(
+  SupraAdjacencyMatrix,
+  Layers,
+  Nodes,
+  Combine = c("max", "min")
+)
 }
 \arguments{
 \item{SupraAdjacencyMatrix}{the supra-adajcency matrix}
@@ -12,6 +17,8 @@ GetMultiKCoreCentrality(SupraAdjacencyMatrix, Layers, Nodes)
 \item{Layers}{scalar, number of layers}
 
 \item{Nodes}{scalar, number of nodes}
+
+\item{Combine}{string, how to combine the values of a node across layers: "max" (default) or "min"}
 }
 \value{
 Vector of K-core centralities

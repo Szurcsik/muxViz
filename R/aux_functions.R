@@ -139,11 +139,20 @@ reshapeR <- function(A, n, m) {
 #' @export
 diagR <- function(x, n, offset = 0) {
   # cannot call this function just "diag", because it's an R builtin command
-  # (to-do) add check on the length of x for offset != 0
   x <- as.numeric(x)
-  M <- zeros(n, n)
-  M[which(row(M) + offset == col(M))] <- x
-  return(M)
+  size <- n - abs(offset)
+  if (size <= 0) return(.EmptySparse(n))
+  if (!length(x) %in% c(1, size)) {
+    stop("diagR:ERROR! x must have length 1 or ", size, ", not ", length(x), ".")
+  }
+  i <- seq_len(size) + max(0, -offset)
+  # sparse: only the elements of the diagonal are allocated
+  return(Matrix::drop0(Matrix::sparseMatrix(
+    i = i,
+    j = i + offset,
+    x = rep_len(x, size),
+    dims = c(n, n)
+  )))
 }
 
 #' Return the trace of input matrix
